@@ -1,0 +1,121 @@
+//! Run each irreversible probe in a fresh, single-threaded executable.
+use nix::libc;
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    os::unix::{
+        io::AsRawFd,
+        net::{UnixListener, UnixStream},
+        process::ExitStatusExt,
+    },
+    process::{Command, Stdio},
+};
+
+fn main() {
+    if let Ok(mode) = std::env::var("PROBE") {
+        return probe(&mode);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _unix = UnixListener::bind(dir.path().join("socket")).unwrap();
+    for mode in ["isolate", "threads", "cpu"] {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PROBE", mode)
+            .env("TCP", tcp.local_addr().unwrap().to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"hello").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let message = String::from_utf8_lossy(&out.stderr);
+        if mode == "cpu" {
+            assert!(
+                matches!(out.status.signal(), Some(libc::SIGKILL | libc::SIGXCPU)),
+                "{message}"
+            );
+        } else {
+            assert!(out.status.success(), "{mode}: {} {message}", out.status);
+            if mode == "isolate" {
+                assert_eq!(out.stdout, b"hello");
+                assert_eq!(message, "ok");
+            }
+        }
+    }
+}
+
+fn probe(mode: &str) {
+    let tcp = std::env::var("TCP").unwrap();
+    let parent = unsafe { libc::getppid() };
+    fs::write("secret", "data").unwrap();
+    let retained = fs::File::open("secret").unwrap();
+    let extra = retained.as_raw_fd();
+    std::mem::forget(retained);
+    TcpStream::connect(&tcp).unwrap();
+    UnixStream::connect("socket").unwrap();
+    assert_eq!(unsafe { libc::kill(parent, 0) }, 0);
+    assert!(Command::new("/usr/bin/true").status().unwrap().success());
+    if mode == "threads" {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b = barrier.clone();
+        let worker = std::thread::spawn(move || {
+            b.wait();
+        });
+        assert!(enter().is_err());
+        barrier.wait();
+        return worker.join().unwrap();
+    }
+    enter().unwrap();
+    if mode == "cpu" {
+        let started = std::time::Instant::now();
+        while started.elapsed().as_secs() < 5 {
+            std::hint::spin_loop();
+        }
+        panic!("CPU limit did not stop the process");
+    }
+    assert!(fs::read("secret").is_err());
+    assert!(fs::metadata("secret").is_err());
+    assert!(fs::write("secret", "bad").is_err());
+    assert!(fs::write("new", "bad").is_err());
+    assert!(unsafe { libc::read(extra, (&mut 0u8 as *mut u8).cast(), 1) } < 0);
+    assert!(TcpStream::connect(&tcp).is_err());
+    assert!(UnixStream::connect("socket").is_err());
+    assert!(unsafe { libc::kill(parent, 0) } < 0);
+    assert!(Command::new("/usr/bin/true").status().is_err());
+    #[cfg(target_os = "linux")]
+    unsafe {
+        assert_eq!(libc::syscall(libc::SYS_clone3, 0, 0), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        assert_eq!(
+            libc::mmap(
+                std::ptr::null_mut(),
+                1024 * 1024 * 1024,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0
+            ),
+            libc::MAP_FAILED
+        );
+    }
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input).unwrap();
+    print!("{input}");
+    eprint!("ok");
+}
+
+fn enter() -> std::io::Result<()> {
+    unsafe {
+        sandbox_runtime::strict::enter(sandbox_runtime::strict::Limits {
+            cpu_seconds: 1,
+            memory_bytes: 512 * 1024 * 1024,
+        })
+    }
+}

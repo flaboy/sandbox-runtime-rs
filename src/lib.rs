@@ -10,6 +10,7 @@ pub mod error;
 pub mod manager;
 pub mod proxy;
 pub mod sandbox;
+pub mod strict;
 pub mod utils;
 pub mod violation;
 
