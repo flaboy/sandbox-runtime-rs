@@ -19,18 +19,24 @@ fn main() {
     let dir = tempfile::tempdir().unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let _unix = UnixListener::bind(dir.path().join("socket")).unwrap();
-    for mode in ["isolate", "threads", "cpu"] {
+    for mode in ["null-stdin", "isolate", "threads", "cpu"] {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .current_dir(dir.path())
             .env_clear()
             .env("SRT_STRICT_TEST_PROBE", mode)
             .env("TCP", tcp.local_addr().unwrap().to_string())
-            .stdin(Stdio::piped())
+            .stdin(if mode == "null-stdin" {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(b"hello").unwrap();
+        if let Some(mut input) = child.stdin.take() {
+            input.write_all(b"hello").unwrap();
+        }
         let out = child.wait_with_output().unwrap();
         let message = String::from_utf8_lossy(&out.stderr);
         if mode == "cpu" {
@@ -49,6 +55,12 @@ fn main() {
 }
 
 fn probe(mode: &str) {
+    if mode == "null-stdin" {
+        let error = enter().expect_err("strict entry accepted non-pipe stdin");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("pipe on fd 0"), "{error}");
+        return;
+    }
     let tcp = std::env::var("TCP").unwrap();
     let parent = unsafe { libc::getppid() };
     fs::write("secret", "data").unwrap();
