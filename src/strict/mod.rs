@@ -21,7 +21,8 @@ pub struct Limits {
 /// cannot be undone. The parent must enforce wall time and bound output.
 ///
 /// # Safety
-/// Must be called in a fresh single-threaded worker with no live owners or
+/// Call in a fresh worker with no concurrent descriptor access or thread
+/// creation during entry. There must be no live owners or
 /// borrowers of descriptors above 2. All such inherited descriptors are closed.
 pub unsafe fn enter(limits: Limits) -> io::Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -76,7 +77,12 @@ pub unsafe fn enter(limits: Limits) -> io::Result<()> {
 fn check(result: i64, step: &str) -> io::Result<()> {
     if result < 0 {
         let e = io::Error::last_os_error();
-        return Err(io::Error::new(e.kind(),format!("strict sandbox could not {step}: {e}; verify worker OS support and permissions before retrying")));
+        return Err(io::Error::new(
+            e.kind(),
+            format!(
+                "strict sandbox could not {step}: {e}; verify OS support and worker permissions"
+            ),
+        ));
     }
     Ok(())
 }

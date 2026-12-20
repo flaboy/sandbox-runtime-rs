@@ -5,7 +5,7 @@ use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     os::unix::{
-        io::AsRawFd,
+        io::IntoRawFd,
         net::{UnixListener, UnixStream},
         process::ExitStatusExt,
     },
@@ -13,7 +13,7 @@ use std::{
 };
 
 fn main() {
-    if let Ok(mode) = std::env::var("PROBE") {
+    if let Ok(mode) = std::env::var("SRT_STRICT_TEST_PROBE") {
         return probe(&mode);
     }
     let dir = tempfile::tempdir().unwrap();
@@ -23,7 +23,7 @@ fn main() {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .current_dir(dir.path())
             .env_clear()
-            .env("PROBE", mode)
+            .env("SRT_STRICT_TEST_PROBE", mode)
             .env("TCP", tcp.local_addr().unwrap().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -52,9 +52,7 @@ fn probe(mode: &str) {
     let tcp = std::env::var("TCP").unwrap();
     let parent = unsafe { libc::getppid() };
     fs::write("secret", "data").unwrap();
-    let retained = fs::File::open("secret").unwrap();
-    let extra = retained.as_raw_fd();
-    std::mem::forget(retained);
+    let extra = fs::File::open("secret").unwrap().into_raw_fd();
     TcpStream::connect(&tcp).unwrap();
     UnixStream::connect("socket").unwrap();
     assert_eq!(unsafe { libc::kill(parent, 0) }, 0);
@@ -86,13 +84,29 @@ fn probe(mode: &str) {
     assert!(UnixStream::connect("socket").is_err());
     assert!(unsafe { libc::kill(parent, 0) } < 0);
     assert!(Command::new("/usr/bin/true").status().is_err());
+    unsafe {
+        match libc::fork() {
+            0 => libc::_exit(1),
+            -1 => (),
+            _ => panic!("sandbox allowed fork"),
+        }
+    }
     #[cfg(target_os = "linux")]
     unsafe {
-        assert_eq!(libc::syscall(libc::SYS_clone3, 0, 0), -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EPERM)
-        );
+        for number in [
+            libc::SYS_clone3,
+            libc::SYS_process_vm_readv,
+            libc::SYS_ptrace,
+            libc::SYS_execve,
+            libc::SYS_openat,
+            libc::SYS_socket,
+        ] {
+            assert_eq!(libc::syscall(number, 0, 0, 0, 0, 0, 0), -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM)
+            );
+        }
         assert_eq!(
             libc::mmap(
                 std::ptr::null_mut(),
@@ -103,6 +117,10 @@ fn probe(mode: &str) {
                 0
             ),
             libc::MAP_FAILED
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOMEM)
         );
     }
     let mut input = String::new();

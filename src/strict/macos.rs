@@ -72,5 +72,8 @@ pub(super) unsafe fn restrict() -> io::Result<()> {
         sandbox_free_error(error);
         text
     };
-    Err(io::Error::new(io::ErrorKind::PermissionDenied,format!("Seatbelt initialization failed: {reason}; verify the worker can install a sandbox profile on this macOS version")))
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("Seatbelt initialization failed: {reason}; verify macOS sandbox permissions"),
+    ))
 }

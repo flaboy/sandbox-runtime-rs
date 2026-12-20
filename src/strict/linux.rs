@@ -4,11 +4,7 @@ use std::mem::size_of;
 
 pub(super) fn check_threads() -> io::Result<()> {
     let count = std::fs::read_dir("/proc/self/task")
-        .and_then(|entries| {
-            entries
-                .map(|entry| entry.map(|_| ()))
-                .collect::<io::Result<Vec<_>>>()
-        })
+        .and_then(|mut entries| entries.try_fold(0, |n, entry| entry.map(|_| n + 1)))
         .map_err(|e| {
             io::Error::new(
                 e.kind(),
@@ -17,7 +13,7 @@ pub(super) fn check_threads() -> io::Result<()> {
                 ),
             )
         })?;
-    single(count.len())
+    single(count)
 }
 
 pub(super) unsafe fn close_extra() -> io::Result<()> {
@@ -57,7 +53,10 @@ unsafe fn landlock() -> io::Result<()> {
     );
     check(abi, "query Landlock ABI (requires ABI >= 6)")?;
     if abi < 6 {
-        return Err(io::Error::new(io::ErrorKind::Unsupported,format!("strict sandbox found Landlock ABI {abi}; use a kernel with Landlock ABI 6 or higher")));
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("found Landlock ABI {abi}; use a worker with Landlock ABI >= 6"),
+        ));
     }
     let rules = Ruleset {
         handled_access_fs: (1 << 16) - 1,
