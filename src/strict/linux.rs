@@ -1,6 +1,5 @@
 use super::*;
 use libc::*;
-use std::mem::size_of;
 
 pub(super) fn check_threads() -> io::Result<()> {
     let count = std::fs::read_dir("/proc/self/task")
@@ -36,34 +35,40 @@ pub(super) unsafe fn restrict() -> io::Result<()> {
     seccomp()
 }
 
-unsafe fn landlock() -> io::Result<()> {
-    // ABI 6 covers filesystem rights through IOCTL_DEV, TCP bind/connect,
-    // and scoping of abstract Unix sockets and signals. No allow rules.
-    #[repr(C)]
-    struct Ruleset {
-        handled_access_fs: u64,
-        handled_access_net: u64,
-        scoped: u64,
+// Landlock extends the ruleset by appending u64 fields. The seccomp
+// allowlist remains mandatory on every ABI, including for ioctl, socket
+// and signal operations that older Landlock versions cannot mediate.
+fn ruleset(abi: c_long) -> io::Result<&'static [u64]> {
+    const FS: u64 = (1 << 15) - 1; // through TRUNCATE
+    const IOCTL_DEV: u64 = 1 << 15;
+    const TCP: u64 = 3; // bind and connect
+    const SCOPES: u64 = 3; // abstract Unix sockets and signals
+    match abi {
+        4 => Ok(&[FS, TCP]),
+        5 => Ok(&[FS | IOCTL_DEV, TCP]),
+        6.. => Ok(&[FS | IOCTL_DEV, TCP, SCOPES]),
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("found Landlock ABI {abi}; use a worker with Landlock ABI >= 4"),
+        )),
     }
+}
+
+unsafe fn landlock() -> io::Result<()> {
     let abi = syscall(
         SYS_landlock_create_ruleset,
-        std::ptr::null::<Ruleset>(),
+        std::ptr::null::<u64>(),
         0usize,
         1,
     );
-    check(abi, "query Landlock ABI (requires ABI >= 6)")?;
-    if abi < 6 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("found Landlock ABI {abi}; use a worker with Landlock ABI >= 6"),
-        ));
-    }
-    let rules = Ruleset {
-        handled_access_fs: (1 << 16) - 1,
-        handled_access_net: 3,
-        scoped: 3,
-    };
-    let fd = syscall(SYS_landlock_create_ruleset, &rules, size_of::<Ruleset>(), 0);
+    check(abi, "query Landlock ABI (requires ABI >= 4)")?;
+    let rules = ruleset(abi)?;
+    let fd = syscall(
+        SYS_landlock_create_ruleset,
+        rules.as_ptr(),
+        std::mem::size_of_val(rules),
+        0,
+    );
     check(fd, "create deny-all Landlock ruleset")?;
     let result = check(
         syscall(SYS_landlock_restrict_self, fd, 0),
@@ -160,4 +165,16 @@ unsafe fn seccomp() -> io::Result<()> {
         syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &filter),
         "install strict seccomp filter",
     )
+}
+
+#[test]
+fn landlock_rights_match_the_runtime_abi() {
+    for v in [-1, 0, 1, 2, 3] {
+        assert_eq!(ruleset(v).unwrap_err().kind(), io::ErrorKind::Unsupported);
+    }
+    assert_eq!(ruleset(4).unwrap(), &[0x7fff, 3]);
+    assert_eq!(ruleset(5).unwrap(), &[0xffff, 3]);
+    for v in [6, 7, 10] {
+        assert_eq!(ruleset(v).unwrap(), &[0xffff, 3, 3]);
+    }
 }

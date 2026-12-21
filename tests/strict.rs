@@ -79,7 +79,48 @@ fn probe(mode: &str) {
         barrier.wait();
         return worker.join().unwrap();
     }
+    #[cfg(target_os = "linux")]
+    let (addr, mut count) = {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::SocketAddr;
+        let addr =
+            SocketAddr::from_abstract_name(format!("srt-check-{}", std::process::id())).unwrap();
+        let listener = UnixListener::bind_addr(&addr).unwrap();
+        drop(UnixStream::connect_addr(&addr).unwrap());
+        drop(listener.accept().unwrap());
+        drop(listener);
+        let mut count: libc::c_int = 0;
+        assert_eq!(
+            unsafe { libc::ioctl(0, libc::FIONREAD, &mut count as *mut libc::c_int) },
+            0
+        );
+        (addr, count)
+    };
     enter().unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            unsafe { libc::ioctl(0, libc::FIONREAD, &mut count as *mut libc::c_int) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        assert_eq!(
+            UnixStream::connect_addr(&addr).unwrap_err().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        assert_eq!(
+            UnixListener::bind_addr(&addr).unwrap_err().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        assert_eq!(unsafe { libc::kill(parent, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+    }
     if mode == "cpu" {
         let started = std::time::Instant::now();
         while started.elapsed().as_secs() < 5 {
